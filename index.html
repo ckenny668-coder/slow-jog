@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>慢跑小旅行</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#10181c;color:#fff;font-family:system-ui,"Microsoft JhengHei",sans-serif;overflow:hidden}
+canvas#world{position:fixed;inset:0;width:100%;height:100%}
+#hud{position:fixed;top:10px;left:10px;right:10px;display:flex;gap:8px;flex-wrap:wrap}
+.box{background:#0009;border-radius:10px;padding:8px 14px;text-align:center;min-width:86px}
+.box b{display:block;font-size:24px}.box span{font-size:12px;opacity:.75}
+#cam{position:fixed;right:10px;bottom:10px;width:220px;aspect-ratio:4/3;border-radius:10px;background:#000;overflow:hidden}
+#cam video,#cam canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+#mini{position:fixed;right:10px;top:84px;width:220px;background:#0009;border-radius:10px}
+#msg{position:fixed;left:50%;top:40%;transform:translate(-50%,-50%);font-size:28px;background:#000a;padding:14px 26px;border-radius:12px;text-align:center}
+#msg:empty{display:none}
+#bar{position:fixed;left:10px;bottom:10px;display:flex;gap:8px}
+button{font:inherit;border:0;border-radius:8px;padding:10px 18px;cursor:pointer;background:#ffffffdd;color:#123}
+button.go{background:#ffb703;font-weight:700;width:100%;font-size:18px}
+#setup{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000b;padding:16px;overflow:auto}
+.card{background:#f7f4ec;color:#1d2b2f;border-radius:16px;padding:22px;width:min(420px,100%);max-height:100%;overflow:auto}
+label{display:block;margin:10px 0;font-size:14px}
+input,select{display:block;width:100%;font:inherit;padding:8px;border-radius:8px;border:1px solid #bbb;margin-top:4px}
+#log{font-size:13px;margin-top:12px;line-height:1.7}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="world"></canvas>
+<div id="hud">
+  <div class="box"><b id="vCad">0</b><span>步／分</span></div>
+  <div class="box"><b id="vSpd">0.0</b><span>時速（公里）</span></div>
+  <div class="box"><b id="vTime">0:00</b><span>時間</span></div>
+  <div class="box"><b id="vDist">0</b><span>公尺</span></div>
+  <div class="box"><b id="vStep">0</b><span>步</span></div>
+</div>
+<canvas id="mini" width="220" height="190"></canvas>
+<div id="msg"></div>
+<div id="cam" class="hide"><video id="video" autoplay muted playsinline></video><canvas id="pose"></canvas></div>
+<div id="bar" class="hide"><button id="bPause">暫停</button><button id="bView">切換視角</button><button id="bCal">重新校正</button><button id="bEnd">結束</button></div>
+
+<div id="setup"><div class="card">
+  <h2>慢跑小旅行</h2>
+  <p>原地超慢跑，3D 人物沿著七腳川溪前進。</p>
+  <label>暱稱<input id="nick" maxlength="12" placeholder="跑者"></label>
+  <label>路線：花蓮市 七腳川溪<select id="place"><option value="down">順流（往下游）</option><option value="up">逆流（往上游）</option></select></label>
+  <label>起點（沿溪位置 %）<input id="from" type="number" value="0" min="0" max="95" step="5"></label>
+  <label>衣服顏色<select id="color"><option value="#2f6fd6">藍</option><option value="#d9443f">紅</option><option value="#2f9e62">綠</option><option value="#f08a24">橘</option></select></label>
+  <label>什麼時候<select id="when"><option value="day">白天</option><option value="dusk">黃昏</option><option value="night">夜晚</option></select></label>
+  <label>跑多久<select id="mins"><option value="5">5 分鐘</option><option value="10" selected>10 分鐘</option><option value="20">20 分鐘</option><option value="30">30 分鐘</option><option value="0">不限時</option></select></label>
+  <label>節拍器（每分鐘拍數，0 為關閉）<input id="bpm" type="number" value="180" min="0" max="220"></label>
+  <label>步幅（公尺，用來估算距離）<input id="stride" type="number" value="0.5" step="0.05" min="0.2" max="1.5"></label>
+  <label>偵測靈敏度<select id="sens"><option value="0.07">低</option><option value="0.045" selected>中</option><option value="0.028">高（跳動很小也算）</option></select></label>
+  <button class="go" id="bStart">開啟鏡頭開始</button>
+  <p style="margin-top:8px"><button id="bKeys">不用鏡頭，用方向鍵試玩</button></p>
+  <p style="font-size:12px;margin-top:8px">影像只在你的電腦上分析，不會上傳。雙手舉過頭 1.5 秒或按空白鍵暫停；上半身左右轉可轉向；按 C 重新校正、V 換視角。地圖資料 © OpenStreetMap 貢獻者。</p>
+  <div id="log"></div>
+</div></div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const $=id=>document.getElementById(id);
+const world=$('world');
+let cfg={},running=false,paused=false,useCam=false;
+let steps=0,dist=0,elapsed=0,turn=0,stepTimes=[],last=performance.now();
+const keys={};
+
+/* ---------- 紀錄 ---------- */
+const load=()=>{try{return JSON.parse(localStorage.getItem('jogLog'))||[]}catch{return[]}};
+const save=r=>{try{localStorage.setItem('jogLog',JSON.stringify([r,...load()].slice(0,10)))}catch{}};
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+function showLog(){const box=$('log');box.textContent='';
+  for(const r of load()){const d=document.createElement('div');
+    d.textContent=`${r.date}　${r.nick}　${fmt(r.sec)}　${r.steps} 步　${r.dist} 公尺`;box.appendChild(d)}}
+showLog();
+
+/* ---------- 聲音 ---------- */
+let audio,nextBeat=0;
+function metronome(){
+  if(!audio||!cfg.bpm||paused||!running)return;
+  if(nextBeat<audio.currentTime)nextBeat=audio.currentTime+.05;
+  while(nextBeat<audio.currentTime+.2){
+    const o=audio.createOscillator(),g=audio.createGain();
+    o.frequency.value=900;g.gain.setValueAtTime(.12,nextBeat);
+    g.gain.exponentialRampToValueAtTime(.001,nextBeat+.05);
+    o.connect(g).connect(audio.destination);o.start(nextBeat);o.stop(nextBeat+.06);
+    nextBeat+=60/cfg.bpm;
+  }
+}
+setInterval(metronome,50);
+
+/* ---------- 步伐偵測：看肩膀上下起伏 ---------- */
+let base=null,up=false,low=0,high=0,lastStep=0,yaw0=null,handsSince=0,handsLatch=false,seen=0;
+function calibrate(){base=null;yaw0=null}
+function addStep(t){
+  if(t-lastStep<230)return;
+  lastStep=t;steps++;dist+=cfg.stride;stepTimes.push(t);
+}
+function onPose(lm,t){
+  const ls=lm[11],rs=lm[12],nose=lm[0];
+  if(!ls||ls.visibility<.5||rs.visibility<.5)return;
+  seen=t;
+  const w=Math.hypot(ls.x-rs.x,(ls.y-rs.y)*.75)||.2;
+  const y=(ls.y+rs.y)/2;
+  if(base===null){base=y;low=high=y}
+  base+=(y-base)*.04;                       // 緩慢跟隨身體位置
+  const d=(y-base)/w, th=cfg.sens;          // 以肩寬為單位，遠近都通用
+  if(!up&&d<-th){up=true}
+  else if(up&&d>th*.3){up=false;if(!paused)addStep(t)}
+  const yaw=(ls.z-rs.z)/w;
+  if(yaw0===null)yaw0=yaw;
+  const dy=yaw-yaw0;
+  turn=Math.abs(dy)>.35?(dy>0?-1:1):0;      // 左轉 -1、右轉 1
+  const hands=[15,16].every(i=>lm[i].visibility>.5&&lm[i].y<nose.y);
+  if(hands){
+    if(!handsSince)handsSince=t;
+    if(!handsLatch&&t-handsSince>1500){togglePause();handsLatch=true}
+  }else{handsSince=0;handsLatch=false}
+}
+async function startCamera(){
+  const stream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480},audio:false});
+  const v=$('video');v.srcObject=stream;await v.play();$('cam').classList.remove('hide');
+  $('msg').textContent='載入偵測模型中…';
+  const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {PoseLandmarker,FilesetResolver}=await import(V+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(V+'/wasm');
+  const opts=delegate=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate},runningMode:'VIDEO',numPoses:1});
+  let model;
+  try{model=await PoseLandmarker.createFromOptions(files,opts('GPU'))}
+  catch{model=await PoseLandmarker.createFromOptions(files,opts('CPU'))}
+  const c=$('pose'),g=c.getContext('2d');c.width=640;c.height=480;let lastV=-1;
+  (function detect(){
+    if(!useCam)return;
+    if(v.currentTime!==lastV){
+      lastV=v.currentTime;const t=performance.now();
+      const res=model.detectForVideo(v,t);g.clearRect(0,0,640,480);
+      const lm=res.landmarks[0];
+      if(lm){onPose(lm,t);g.fillStyle='#ffb703';
+        for(const i of[0,11,12,13,14,15,16,23,24]){g.beginPath();g.arc(lm[i].x*640,lm[i].y*480,7,0,7);g.fill()}}
+    }
+    requestAnimationFrame(detect);
+  })();
+}
+function stopCamera(){useCam=false;$('video').srcObject?.getTracks().forEach(t=>t.stop());$('cam').classList.add('hide')}
+
+/* ---------- 地圖 (OpenStreetMap) ---------- */
+const BBOX='23.90,121.48,24.05,121.66';
+const QUERY=`[out:json][timeout:40];way["waterway"]["name"~"七腳川"](${BBOX})->.r;.r out geom;
+(way(around.r:220)["highway"];);out geom;(way(around.r:220)["building"];);out geom 2500;`;
+let osm=null,path=[],cum=[0],total=0,isReal=false,mapName='';
+async function loadOSM(){
+  if(osm)return osm;
+  try{const c=JSON.parse(localStorage.getItem('qjcMap'));if(c?.elements?.length)return osm=c}catch{}
+  for(const url of['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']){
+    try{const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:QUERY}),signal:AbortSignal.timeout(45000)});
+      if(!r.ok)continue;const j=await r.json();
+      if(!j.elements?.some(e=>e.tags?.waterway))continue;
+      try{localStorage.setItem('qjcMap',JSON.stringify(j))}catch{}
+      return osm=j}catch(e){console.warn(e)}
+  }
+  return null;
+}
+const len=p=>p.reduce((s,v,i)=>i?s+v.distanceTo(p[i-1]):0,0);
+function chain(ways){          // 依首尾相接串起河道（保持水流方向），取最長的一條
+  const key=p=>p.lat.toFixed(7)+','+p.lon.toFixed(7);
+  const starts=new Map(ways.map(w=>[key(w.geometry[0]),w])),ends=new Set(ways.map(w=>key(w.geometry.at(-1))));
+  const heads=ways.filter(w=>!ends.has(key(w.geometry[0])));
+  return (heads.length?heads:ways).map(w=>{const out=[],used=new Set();
+    while(w&&!used.has(w)){used.add(w);out.push(...w.geometry.slice(out.length?1:0));w=starts.get(key(w.geometry.at(-1)))}
+    return out});
+}
+/* ---------- 3D 場景 ---------- */
+const renderer=new THREE.WebGLRenderer({canvas:$('world'),antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(62,1,.1,6000);
+const hemi=new THREE.HemisphereLight(0xffffff,0x55663f,1.6),sun=new THREE.DirectionalLight(0xfff1d0,1.6);
+sun.position.set(300,500,200);scene.add(hemi,sun);
+const mat=c=>new THREE.MeshLambertMaterial({color:c,side:THREE.DoubleSide});
+let land=new THREE.Group();scene.add(land);
+const V3=(x,y,z)=>new THREE.Vector3(x,y,z);
+function ribbon(pts,off,width,y,color){
+  const v=[],ix=[];
+  pts.forEach((p,i)=>{const d=pts[Math.min(i+1,pts.length-1)].clone().sub(pts[Math.max(i-1,0)]).normalize();
+    for(const k of[off-width/2,off+width/2])v.push(p.x-d.z*k,y,p.z+d.x*k);
+    if(i){const a=i*2-2;ix.push(a,a+1,a+2,a+1,a+3,a+2)}});
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();
+  const m=new THREE.Mesh(g,mat(color));land.add(m);return m;
+}
+const rnd=n=>{const x=Math.sin(n*127.1)*43758.5453;return x-Math.floor(x)};
+function buildWorld(data,reverse){
+  land.traverse(o=>{o.geometry?.dispose();o.material?.dispose?.()});scene.remove(land);land=new THREE.Group();scene.add(land);
+  let river,o=null;isReal=false;
+  if(data){
+    const ways=data.elements.filter(e=>e.tags?.waterway&&e.geometry);
+    o=ways[0].geometry[0];mapName=ways[0].tags.name;
+    const proj=g=>g.map(p=>V3((p.lon-o.lon)*111320*Math.cos(o.lat*Math.PI/180),0,-(p.lat-o.lat)*110940));
+    river=chain(ways).map(proj).sort((a,b)=>len(b)-len(a))[0];isReal=true;
+    for(const e of data.elements){
+      if(!e.geometry||e.tags?.waterway)continue;const p=proj(e.geometry);
+      if(e.tags?.highway)ribbon(p,0,/primary|secondary|trunk/.test(e.tags.highway)?10:/foot|path|cycle/.test(e.tags.highway)?2.5:6,.06,0x6d7075);
+      else if(e.tags?.building&&p.length>3){
+        const s=new THREE.Shape(p.map(q=>new THREE.Vector2(q.x,-q.z)));
+        const h=(+e.tags['building:levels']||1+Math.floor(rnd(e.id%999)*3))*3.2;
+        const m=new THREE.Mesh(new THREE.ExtrudeGeometry(s,{depth:h,bevelEnabled:false}),mat([0xd9cbb4,0xb9c4cc,0xc9a08a,0xe8e4da][e.id%4]));
+        m.rotation.x=-Math.PI/2;land.add(m);
+      }
+    }
+  }else{
+    mapName='示意路線（未載入地圖）';
+    river=Array.from({length:200},(_,i)=>V3(i*12,0,Math.sin(i/14)*90));
+  }
+  // 每 5 公尺重新取樣
+  const pts=[river[0].clone()];
+  for(let i=1;i<river.length;i++){const a=river[i-1],b=river[i],n=Math.max(1,Math.ceil(a.distanceTo(b)/5));
+    for(let k=1;k<=n;k++)pts.push(a.clone().lerp(b,k/n))}
+  path=reverse?pts.slice().reverse():pts;
+  cum=[0];for(let i=1;i<path.length;i++)cum[i]=cum[i-1]+path[i].distanceTo(path[i-1]);total=cum.at(-1);
+
+  const ground=new THREE.Mesh(new THREE.PlaneGeometry(30000,30000),mat(0x6a9a4b));ground.rotation.x=-Math.PI/2;ground.position.y=-.05;land.add(ground);
+  ribbon(pts,0,26,.02,0xa9a48f);ribbon(pts,0,14,.1,0x4b93b8);       // 河床與溪水
+  ribbon(path,16,4,.14,0xc08a63);ribbon(path,16,.15,.16,0xf3ecd8);  // 堤岸步道
+  const n=Math.floor(total/9),trunk=new THREE.InstancedMesh(new THREE.CylinderGeometry(.18,.25,2.4,6),mat(0x6b4a2f),n*2),
+    crown=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1.7,1),mat(0xffffff),n*2),m4=new THREE.Matrix4(),col=new THREE.Color();
+  let q=0;for(let i=0;i<n;i++)for(const off of[21,-19]){
+    const a=at(i*9+rnd(i+off)*5),x=a.p.x-a.d.z*off,z=a.p.z+a.d.x*off,s=.7+rnd(i*3+off)*.7;
+    m4.makeScale(s,s,s).setPosition(x,1.2*s,z);trunk.setMatrixAt(q,m4);
+    m4.makeScale(s,s,s).setPosition(x,3.2*s,z);crown.setMatrixAt(q,m4);
+    crown.setColorAt(q,col.set(rnd(i+off*7)>.9?0xe58fb0:0x3f8a45));q++}
+  trunk.count=crown.count=q;trunk.frustumCulled=crown.frustumCulled=false;land.add(trunk,crown);
+  // 西側中央山脈（示意）
+  const xs=pts.map(p=>p.x),zs=pts.map(p=>p.z),west=Math.min(...xs),mid=(Math.min(...zs)+Math.max(...zs))/2;
+  for(let i=0;i<26;i++){const h=250+rnd(i)*450,m=new THREE.Mesh(new THREE.ConeGeometry(h*1.1,h,7),mat(i%2?0x3f6a5a:0x4d7868));
+    m.position.set(west-1500-rnd(i+50)*500,h/2,mid+(i-13)*330);land.add(m)}
+  drawMiniBase();
+}
+function at(s){               // 路徑上第 s 公尺的位置與方向
+  s=Math.max(0,Math.min(total,s));let lo=0,hi=cum.length-1;
+  while(hi-lo>1){const m=(lo+hi)>>1;cum[m]>s?hi=m:lo=m}
+  const a=path[lo],b=path[hi],d=b.clone().sub(a).normalize();
+  return{p:a.clone().lerp(b,(s-cum[lo])/((cum[hi]-cum[lo])||1)),d};
+}
+function setSky(w){const[c,l]={day:[0x9fd3ff,1.6],dusk:[0xe59a72,1],night:[0x0d1733,.45]}[w];
+  scene.background=new THREE.Color(c);scene.fog=new THREE.Fog(c,250,3200);hemi.intensity=l;sun.intensity=l}
+
+/* ---------- 3D 人物 ---------- */
+const runner=new THREE.Group(),skin=mat(0xe0ac82),shirt=mat(0x2f6fd6),pants=mat(0x23262d),shoe=mat(0xf4f4f4),hair=mat(0x3a3430);
+function part(parent,geo,m,x,y,z){const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);parent.add(o);return o}
+const capsule=(r,l)=>new THREE.CapsuleGeometry(r,l,4,10);
+const body=new THREE.Group();runner.add(body);
+part(body,capsule(.2,.36),shirt,0,1.22,0);part(body,capsule(.17,.06),pants,0,.93,0);
+const head=part(body,new THREE.SphereGeometry(.16,20,16),skin,0,1.72,0);
+part(head,new THREE.SphereGeometry(.17,20,12,0,Math.PI*2,0,Math.PI*.55),hair,0,.02,.01).rotation.x=.35;
+for(const x of[-.055,.055])part(head,new THREE.SphereGeometry(.018,8,8),pants,x,.01,-.152);
+function limb(x,y,r,l1,l2,m1,m2,foot){
+  const top=new THREE.Group();top.position.set(x,y,0);body.add(top);part(top,capsule(r,l1),m1,0,-l1/2,0);
+  const low=new THREE.Group();low.position.y=-l1;top.add(low);part(low,capsule(r*.85,l2),m2,0,-l2/2,0);
+  if(foot)part(low,new THREE.BoxGeometry(.13,.09,.26),shoe,0,-l2-.04,-.06);
+  else part(low,new THREE.SphereGeometry(.06,10,8),skin,0,-l2-.05,0);
+  return{top,low};
+}
+const legs=[-.11,.11].map(x=>limb(x,.9,.085,.4,.4,pants,skin,true));
+const arms=[-.28,.28].map(x=>limb(x,1.43,.062,.27,.25,shirt,skin,false));
+scene.add(runner);
+let phase=0,firstPerson=false,lateral=0;
+function pose(moving,dt){
+  if(moving)phase+=dt*Math.PI*cadence()/60;
+  const s=moving?Math.sin(phase):0;
+  legs.forEach((g,i)=>{const k=i?-s:s;g.top.rotation.x=k*.45;g.low.rotation.x=-Math.max(0,k)*.9});
+  arms.forEach((g,i)=>{const k=i?s:-s;g.top.rotation.x=k*.5;g.low.rotation.x=1.3});
+  body.position.y=moving?Math.abs(Math.cos(phase))*.05:0;
+}
+const mini=$('mini'),mg=mini.getContext('2d');let base2d=document.createElement('canvas'),toMini=p=>[0,0];
+function drawMiniBase(){
+  const xs=path.map(p=>p.x),zs=path.map(p=>p.z),x0=Math.min(...xs),z0=Math.min(...zs),w=Math.max(...xs)-x0,h=Math.max(...zs)-z0;
+  const k=Math.min(196/(w||1),156/(h||1));toMini=p=>[12+(196-w*k)/2+(p.x-x0)*k,22+(156-h*k)/2+(p.z-z0)*k];
+  base2d.width=220;base2d.height=190;const g=base2d.getContext('2d');
+  g.strokeStyle='#59c3f0';g.lineWidth=3;g.beginPath();path.forEach((p,i)=>g[i?'lineTo':'moveTo'](...toMini(p)));g.stroke();
+  g.fillStyle='#fff';g.font='12px sans-serif';g.fillText(mapName+'　北↑',8,14);
+  g.font='9px sans-serif';if(isReal)g.fillText('© OpenStreetMap 貢獻者',8,186);
+}
+let startAt=0;
+function draw(dt){
+  const W=innerWidth,H=innerHeight;
+  if(renderer.domElement.width!==Math.floor(W*renderer.getPixelRatio())||renderer.domElement.height!==Math.floor(H*renderer.getPixelRatio())){
+    renderer.setSize(W,H,false);camera.aspect=W/H;camera.updateProjectionMatrix()}
+  let s=(startAt+drawnDist)%(2*total),back=s>total;if(back)s=2*total-s;   // 到盡頭折返
+  const a=at(s),d=back?a.d.clone().negate():a.d,side=V3(-d.z,0,d.x);
+  const pathSide=V3(-a.d.z,0,a.d.x);
+  runner.position.copy(a.p).addScaledVector(pathSide,16).addScaledVector(side,lateral);
+  runner.rotation.y=Math.atan2(-d.x,-d.z);
+  body.visible=!firstPerson;
+  const want=firstPerson?runner.position.clone().add(V3(0,1.7,0)):runner.position.clone().addScaledVector(d,-4.2).add(V3(0,2.5,0));
+  camera.position.lerp(want,firstPerson||camera.position.distanceTo(want)>30?1:Math.min(1,dt*6));
+  camera.lookAt(runner.position.clone().addScaledVector(d,8).add(V3(0,1.2,0)));
+  renderer.render(scene,camera);
+  mg.clearRect(0,0,220,190);mg.drawImage(base2d,0,0);mg.fillStyle='#ffb703';mg.beginPath();mg.arc(...toMini(a.p),5,0,7);mg.fill();
+}
+
+/* ---------- 主迴圈 ---------- */
+function cadence(){
+  const t=performance.now();stepTimes=stepTimes.filter(s=>t-s<5000);
+  if(stepTimes.length<3||t-lastStep>1500)return 0;
+  return Math.round(60000*(stepTimes.length-1)/(stepTimes.at(-1)-stepTimes[0]));
+}
+let drawnDist=0;
+function loop(t){
+  const dt=Math.min(.1,(t-last)/1000);last=t;
+  if(running&&!paused){
+    elapsed+=dt;
+    if(!useCam){
+      if(keys.ArrowUp&&t-lastStep>(keys.Shift?545:333))addStep(t);
+      turn=keys.ArrowLeft?-1:keys.ArrowRight?1:0;
+    }
+    if(cfg.mins&&elapsed>=cfg.mins*60)finish();
+  }
+  drawnDist+=(dist-drawnDist)*Math.min(1,dt*5);
+  lateral=Math.max(-1.6,Math.min(1.6,lateral+(paused?0:turn)*dt*1.5));
+  pose(running&&!paused&&cadence()>0,dt);
+  const c=cadence();
+  $('vCad').textContent=c;$('vSpd').textContent=(c*(cfg.stride||.5)*.06).toFixed(1);
+  $('vTime').textContent=fmt(elapsed);$('vDist').textContent=Math.round(dist);$('vStep').textContent=steps;
+  if(running&&useCam&&seen)$('msg').textContent=paused?'暫停中':t-seen>2000?'看不到你，請退後一點讓肩膀入鏡':'';
+  draw(dt);requestAnimationFrame(loop);
+}
+buildWorld(null);setSky('day');requestAnimationFrame(loop);
+
+/* ---------- 控制 ---------- */
+function togglePause(){if(!running)return;paused=!paused;$('bPause').textContent=paused?'繼續':'暫停';$('msg').textContent=paused?'暫停中':''}
+async function start(cam){
+  cfg={nick:$('nick').value.trim()||'跑者',place:$('place').value,when:$('when').value,mins:+$('mins').value,
+    bpm:+$('bpm').value,stride:+$('stride').value||.5,sens:+$('sens').value};
+  steps=dist=elapsed=drawnDist=lateral=turn=lastStep=seen=0;stepTimes=[];paused=false;calibrate();
+  $('bPause').textContent='暫停';
+  audio??=new AudioContext();audio.resume();
+  $('setup').classList.add('hide');useCam=cam;
+  $('msg').textContent='載入七腳川溪地圖中…';
+  const data=await loadOSM();
+  buildWorld(data,cfg.place==='up');setSky(cfg.when);shirt.color.set($('color').value);
+  startAt=total*Math.min(95,Math.max(0,+$('from').value||0))/100;
+  if(!data)alert('地圖資料暫時載不到，這次先用示意路線。可稍後重新整理再試。');
+  if(cam){
+    try{await startCamera()}
+    catch(e){console.error(e);stopCamera();$('setup').classList.remove('hide');
+      $('msg').textContent='';alert('鏡頭或偵測模型無法啟動：'+e.message+'\n請確認已允許相機、網路正常，或改用方向鍵試玩。');return}
+    $('msg').textContent='站到上半身入鏡的位置，開始原地跑';
+  }else $('msg').textContent='按住 ↑ 前進（加 Shift 是散步），← → 轉向';
+  running=true;$('bar').classList.remove('hide');
+  $('bView').blur();
+  if(!cam)setTimeout(()=>{if(running&&!paused)$('msg').textContent=''},3000);
+}
+function finish(){
+  if(!running)return;running=false;stopCamera();$('bar').classList.add('hide');
+  if(steps)save({date:new Date().toLocaleDateString('zh-TW'),nick:cfg.nick,sec:elapsed,steps,dist:Math.round(dist)});
+  $('msg').textContent='';showLog();$('setup').classList.remove('hide');
+}
+$('bStart').onclick=()=>start(true);$('bKeys').onclick=()=>start(false);
+$('bPause').onclick=togglePause;$('bCal').onclick=calibrate;$('bView').onclick=()=>firstPerson=!firstPerson;$('bEnd').onclick=finish;
+addEventListener('keydown',e=>{keys[e.key]=true;
+  if(!running)return;
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)togglePause()}
+  if(e.key.toLowerCase()==='c')calibrate();
+  if(e.key.toLowerCase()==='v')firstPerson=!firstPerson;
+});
+addEventListener('keyup',e=>keys[e.key]=false);
+</script>
+</body>
+</html>
